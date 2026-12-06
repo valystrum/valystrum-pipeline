@@ -5,6 +5,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Tells Valystrum when a branch is deleted, so a finding only that branch carried no longer stays open.
+  delete:
 
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
           # The action deepens a shallow clone itself, but setting this is faster.
           fetch-depth: 0
 
-      - uses: valystrum/valystrum-pipeline@v1
+      - uses: valystrum/valystrum-pipeline@v2
         with:
           webhook-url: https://app.valystrum.io/api/v1/acme/pipeline/scan
           webhook-secret: ${{ secrets.CS_WEBHOOK_SECRET }}

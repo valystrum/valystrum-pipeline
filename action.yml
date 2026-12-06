@@ -26,16 +26,19 @@ inputs:
     description: "Fail the job when the scan returns passed=false (any critical/high finding)."
     default: "true"
   fail-on-error:
-    description: "Fail the job if the scan endpoint cannot be reached, refuses the request, answers that it could not complete the scan (an error in the answer), or did not finish checking the files the action sent (its code and IaC scanner timed out, failed or is not configured). Default false: a scanner outage must not block your merges."
-    default: "false"
+    description: "Fail the job if the scan endpoint cannot be reached, refuses the request (a request over 2 MB included), answers that it could not complete the scan (an error in the answer), did not finish checking the files the action sent (its code and IaC scanner timed out, failed or is not configured), or could not read every line of the change for secrets (a file of the diff it could not read, a binary file read only in part or not at all): nothing, or not everything, was checked. Default true. Only 'false' lets such a job pass with a warning, accepting that a change nobody checked goes through."
+    default: "true"
   github-token:
     description: "Token used by Valystrum to post the findings as a PR comment. Omit to skip commenting."
     default: ""
 
 outputs:
   passed:
-    description: "'true' when no critical/high finding was reported."
-    value: ${{ steps.scan.outputs.passed }}
+    description: "'true' when the scan ran and finished and no critical/high finding was reported; 'false' also when it did not run or finish, or there was nothing to scan."
+    value: ${{ steps.scan.outputs.passed || 'false' }}
+  checked:
+    description: "'false' when the scan did not run or did not finish (nothing, or not everything, was checked), or there was nothing to scan, else 'true'."
+    value: ${{ steps.scan.outputs.checked || 'false' }}
   findings:
     description: "Number of findings reported."
     value: ${{ steps.scan.outputs.findings }}
@@ -46,8 +49,42 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: deleted
+      name: Tell Valystrum the branch is gone
+      if: github.event_name == 'delete' && github.event.ref_type == 'branch'
+      shell: bash
+      env:
+        WEBHOOK_URL: ${{ inputs.webhook-url }}
+        WEBHOOK_SECRET: ${{ inputs.webhook-secret }}
+        FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        DELETED: ${{ github.event.ref }}
+      run: |
+        set -euo pipefail
+        # A deleted branch: nothing to scan. Valystrum is told the branch is gone, so a finding only that branch held
+        # no longer stays open for it. Signed as the scan is, with a fresh stamp on each attempt.
+        BODY=$(jq -cn --arg repo "$GITHUB_REPOSITORY" --arg branch "$DELETED" '{repo: $repo, deletedBranch: $branch}')
+        for ATTEMPT in 1 2 3; do
+          T=$(date +%s)
+          SIGNATURE=$(printf '%s.%s' "$T" "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')
+          CODE=$(curl -sS --max-time 30 -o "$RUNNER_TEMP/valystrum-deleted.json" -w '%{http_code}' -X POST "$WEBHOOK_URL" \
+            -H 'content-type: application/json' -H "x-cs-signature: t=$T,v1=$SIGNATURE" --data-binary "$BODY") || CODE="000"
+          case "$CODE" in 000|408|429|5??) ;; *) break ;; esac
+          if [ "$ATTEMPT" -lt 3 ]; then sleep $((1 << (ATTEMPT - 1))); fi
+        done
+        # Told only when the answer says so: one JSON object with a numeric `findings`. An empty body, two documents or a
+        # proxy's page told nothing (read whole with -s, so no jq version takes no input for an answer).
+        if [ "$CODE" = "200" ] && TOLD=$(jq -rs 'if length == 1 and (.[0] | type == "object") and (.[0].findings | type == "number") then .[0].findings else error("not told") end' "$RUNNER_TEMP/valystrum-deleted.json" 2>/dev/null); then
+          echo "Valystrum was told $DELETED is gone: it no longer holds the $TOLD finding(s) it had read."
+        elif [ "$FAIL_ON_ERROR" = "false" ]; then
+          echo "::warning::Valystrum could not be told that $DELETED is gone (HTTP $CODE): its findings stay as they are."
+        else
+          echo "::error::Valystrum could not be told that $DELETED is gone (HTTP $CODE): its findings stay as they are. Run the job again; fail-on-error: false lets it pass."
+          exit 1
+        fi
+
     - id: diff
       name: Compute the pull-request diff
+      if: github.event_name != 'delete'
       shell: bash
       env:
         BASE_REF_INPUT: ${{ inputs.base-ref }}
@@ -61,10 +98,13 @@ runs:
         # to diff against — the scan then sees "no changes" on every run and
         # silently reports nothing. Deepen here rather than making every caller
         # remember `fetch-depth: 0`.
+        SHALLOW=""
         if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
           echo "Shallow clone detected — fetching history so the diff has a base."
           git fetch --unshallow --quiet || git fetch --depth=50 --quiet || true
+          [ "$(git rev-parse --is-shallow-repository)" != "true" ] || SHALLOW=1   # the history is still cut off
         fi
+        MISSING=""
 
         BASE="${BASE_REF_INPUT:-}"
         if [ -z "$BASE" ] && [ -n "${PR_BASE_SHA:-}" ]; then
@@ -81,23 +121,204 @@ runs:
         if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
           echo "::warning::Base ref '$BASE' is not in this clone; falling back to HEAD~1."
           BASE="$(git rev-parse -q --verify HEAD~1 || git rev-parse HEAD)"
+          MISSING=1
         fi
+        # A clone whose history stays cut off holds neither the base nor, for the fallback, the commit before: no diff
+        # shows the change, and the scan step fails on it. A repository's first commit has no parent and passes.
+        HISTORY=""
+        if [ -n "$SHALLOW" ] && { [ -n "$MISSING" ] || { [ "$BASE" = "$(git rev-parse HEAD)" ] && case "$(git cat-file commit HEAD)" in *$'\n'"parent "*) true ;; *) false ;; esac; }; }; then
+          HISTORY=missing
+        fi
+        echo "history=$HISTORY" >> "$GITHUB_OUTPUT"
 
         echo "Diffing $BASE..HEAD"
-        # shellcheck disable=SC2086 — PATHS is an intentional word-split pathspec
+        DIFF="$RUNNER_TEMP/valystrum.diff"
+        # Renames are found over the whole change at 30% similarity, so a file moved into or out of PATHS, or moved and much
+        # rewritten, keeps its findings; PATHS then keeps what it selects and both sides of each rename it touches. Paths are
+        # written as they are (core.quotePath off, -z lists), so one with a character git would quote is read too.
+        set --
+        # Pathspecs are read as written (`:(literal)` and `:(glob)` here), whatever the runner's environment says: under
+        # GIT_LITERAL_PATHSPECS an exclusion matches no file, and the diff would come out empty. Every diff names its paths
+        # from the repository's top (diff.relative off), whatever directory the scan runs in.
+        unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
         if [ -n "$PATHS" ]; then
-          git diff --unified=3 "$BASE"...HEAD -- $PATHS > "$RUNNER_TEMP/valystrum.diff"
-        else
-          git diff --unified=3 "$BASE"...HEAD > "$RUNNER_TEMP/valystrum.diff"
+          SELECTED=$'\n'
+          # shellcheck disable=SC2086  # PATHS is an intentional word-split pathspec
+          while IFS= read -r -d '' f; do SELECTED="$SELECTED$f"$'\n'; done < <(git -c diff.relative=false diff -z --name-only --no-renames "$BASE"...HEAD -- $PATHS)
+          # shellcheck disable=SC2086  # as above
+          set -- -- $PATHS
+          while IFS= read -r -d '' status && IFS= read -r -d '' from && IFS= read -r -d '' to; do
+            case "$SELECTED" in *$'\n'"$from"$'\n'* | *$'\n'"$to"$'\n'*) set -- "$@" ":(literal)$from" ":(literal)$to" ;; esac
+          done < <(git -c diff.relative=false diff -z --name-status -M30% --diff-filter=R "$BASE"...HEAD)
         fi
-
-        CHANGED=$(git diff --name-only "$BASE"...HEAD ${PATHS:+-- $PATHS} | wc -l | tr -d ' ')
+        CHANGED=$(git -c diff.relative=false diff -z --name-only -M30% "$BASE"...HEAD "$@" | tr -cd '\0' | wc -c | tr -d ' ')
+        # The lockfiles stay out, which Valystrum never reads for secrets: by their exact name at the end of a path, as the
+        # secret rule skips them, so a file under a directory of that name is read.
+        [ $# -gt 0 ] || set -- --
+        for f in package-lock.json yarn.lock pnpm-lock.yaml poetry.lock Gemfile.lock go.sum Cargo.lock; do set -- "$@" ":(top,exclude,glob,icase)**/$f"; done
+        # 1. The text, as git reads it: --no-ext-diff, --no-textconv and --no-color, so no external diff tool, text conversion
+        # or colour; the prefixes, whatever diff.noprefix or diff.mnemonicPrefix say; --irreversible-delete, so a deleted file
+        # is its header alone. A file git takes for binary (a NUL byte in its first 8000 bytes, an attribute, a diff driver,
+        # core.bigFileThreshold) is a "Binary files differ" chunk, dropped here: 2 and 3 below read it.
+        git -c core.quotePath=false -c diff.relative=false diff --no-color --no-ext-diff --no-textconv --irreversible-delete --src-prefix=a/ --dst-prefix=b/ --unified=3 -M30% "$BASE"...HEAD "$@" \
+          | LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v BINMODE=3 '
+        function flush(  i) { for (i = 1; i <= n; i++) print b[i]; n = 0 }
+        /^diff --git / { flush(); h = 1; skip = 0; b[++n] = $0; next }
+        skip { next }
+        h && /^Binary files / { n = 0; skip = 1; next }
+        h && /^@@/ { flush(); h = 0; print; next }
+        h { b[++n] = $0; next }
+        { print }
+        END { flush() }' > "$DIFF"
+        # The files git took for binary, each judged by its committed blob, in one stream: a NUL byte in its first 8000 bytes
+        # makes it binary (3), else its text goes in 2 (binary only by an attribute, a driver or a size).
+        # The same pairs as 1 (renames at 30%), so a rename between a binary file and a text file has its new side read.
+        RAW=()
+        RAWP=()
+        while IFS= read -r -d '' meta && IFS= read -r -d '' f; do
+          case "${meta##* }" in R*) IFS= read -r -d '' f ;; esac   # a rename: its new path follows
+          RAW+=("$meta"); RAWP+=("$f")
+        done < <(git -c diff.relative=false diff -z --raw --no-abbrev -M30% "$BASE"...HEAD "$@")
+        LIST=()
+        i=0
+        while IFS= read -r -d '' rec; do
+          meta=${RAW[$i]-}; p=${RAWP[$i]-}; i=$((i + 1))
+          f=${rec#*$'\t'*$'\t'}
+          [ -n "$f" ] || { IFS= read -r -d '' f && IFS= read -r -d '' f; }   # a rename: its two paths follow, the new one last
+          case "$rec" in -$'\t'-$'\t'*) ;; *) continue ;; esac
+          mode=${meta#:* }; mode=${mode%% *}; sha=${meta% *}; sha=${sha##* }
+          case "${meta##* }:$mode" in D:* | *:160000) continue ;; esac   # deleted, or a submodule: nothing to read
+          [ "$p" = "$f" ] || sha=0000000000000000000000000000000000000000   # the two lists out of step: no blob, so the file goes as text (2)
+          LIST+=("$f")
+          printf '%s\n' "$sha"
+        done < <(git -c diff.relative=false diff -z --numstat --no-textconv -M30% "$BASE"...HEAD "$@") > "$DIFF.shas"
+        # A binary blob's text, framed by the sizes cat-file gives, NUL bytes made \001 and \001 bytes \002 so the two stay
+        # apart: split at NUL bytes and line ends, each other run of unprintable bytes made one space, every piece of 3 or more
+        # characters kept with its line (UTF-16, a byte-order mark or a NUL at every second byte, loses its NUL bytes first);
+        # at most 64 KB a file, written to $DIFF.runs after a line "=<bytes> <whole|cut|none>". A long line is read in slices
+        # of 64 KB (a key across a slice's edge is not found), so no byte shape takes the awk past a bounded memory; a blob too
+        # large to read (?TOOBIG below) is a cut file with no text.
+        RUNS_AWK='
+        function emit(line,   i, n, m, j, s, t, part, frag, o, L) {
+          if (c) return
+          L = length(line)
+          if (L > 65536) { for (o = 1; o <= L && !c; o += 65536) emit(substr(line, o, 65536)); return }
+          if (u) gsub(/\001+/, "", line)   # a run of NUL bytes is one match (gawk on Git Bash pays by the match)
+          n = split(line, part, /\001+/)
+          for (i = 1; i <= n; i++) {
+            if (part[i] == "") continue
+            m = split(part[i], frag, /[^\t -~]+/); s = ""
+            for (j = 1; j <= m; j++) { t = frag[j]; gsub(/[ \t]/, "", t); if (length(t) >= 3) s = s (s == "" ? "" : " ") frag[j] }
+            if (s == "") continue
+            if (w + length(s) + 2 > cap) { c = 1; return }
+            r[++nr] = "+" s; w += length(s) + 2
+          }
+        }
+        function decide(  i, s, L, e, o) {
+          if (!z) { d = "txt"; return }
+          d = "bin"; s = ""
+          for (i = 1; i <= nbuf && length(s) < 512; i++) s = s buf[i] "\n"
+          s = substr(s, 1, 512); L = length(s); e = 0; o = 0
+          for (i = 1; i <= L; i++) if (substr(s, i, 1) == "\001") { if (i % 2) o++; else e++ }
+          u = s ~ /^(\377\376|\376\377)/ || (L >= 6 && (e >= 0.9 * int(L / 2) || o >= 0.9 * int(L / 2)))
+          for (i = 1; i <= nbuf; i++) emit(buf[i])
+        }
+        function done(  i) {
+          if (d == "") decide()
+          if (d != "bin") { print "text"; return }
+          print "=" w " " (c ? "cut" : w ? "whole" : "none") > out
+          for (i = 1; i <= nr; i++) print r[i] > out
+          print "binary"
+        }
+        BEGIN { out = ENVIRON["RUNS_OUT"]; FS = "\n" }
+        left == 0 {
+          split($0, h, " "); left = h[2] == "missing" ? 0 : h[3] + 1
+          d = ""; z = 0; seen = 0; nbuf = 0; u = 0; c = 0; w = 0; nr = 0
+          if (h[1] == "?TOOBIG") { d = "bin"; c = 1 }
+          if (left == 0) done()
+          next
+        }
+        {
+          left -= length($0) + 1
+          if (d == "") {
+            if (seen < 8000 && index(substr($0, 1, 8000 - seen), "\001")) z = 1
+            buf[++nbuf] = $0; seen += length($0) + 1
+            if (seen >= 8000) decide()
+          } else if (d == "bin") emit($0)
+          if (left == 0) done()
+        }'
+        # A blob over 8 MB is not read: a NUL in its first 8000 bytes makes it a cut binary file with no text (?TOOBIG), else its
+        # text goes in 2. Every file listed must come back from the reading, or the scan stops here, failed, never passing a
+        # change it did not read.
+        while read -r sha type size; do
+          if [ "$type" = blob ] && [ "$size" -gt "${VALYSTRUM_BINARY_READ_MAX:-8388608}" ]; then
+            n=$(git cat-file blob "$sha" 2>/dev/null | head -c 8000 | LC_ALL=C tr -cd '\000' | wc -c | tr -d ' ') || true
+            if [ "${n:-0}" != 0 ]; then sha="?TOOBIG"; else sha=0000000000000000000000000000000000000000; fi   # git reads neither as a ref name
+          fi
+          printf '%s\n' "$sha"
+        done < <(git cat-file --batch-check < "$DIFF.shas") > "$DIFF.read"
+        : > "$DIFF.status"
+        [ "${#LIST[@]}" = 0 ] || git cat-file --batch < "$DIFF.read" | LC_ALL=C tr '\000\001' '\001\002' | RUNS_OUT="$DIFF.runs" LC_ALL=C awk -v BINMODE=3 -v cap=65536 "$RUNS_AWK" > "$DIFF.status" || : > "$DIFF.status"
+        TEXTS=()
+        i=0
+        while IFS= read -r st; do
+          f=${LIST[$i]}; i=$((i + 1))
+          if [ "$st" = text ]; then TEXTS+=(":(top,literal)$f"); continue; fi
+          # Its header as git writes it: the name quoted only where it holds a line end.
+          case "$f" in
+            *$'\n'* | *$'\r'*) q=${f//\\/\\\\}; q=${q//\"/\\\"}; q=${q//$'\n'/\\n}; q=${q//$'\r'/\\r}; printf 'diff --git "a/%s" "b/%s"\n' "$q" "$q" ;;
+            *) printf 'diff --git a/%s b/%s\n' "$f" "$f" ;;
+          esac
+        done < "$DIFF.status" > "$DIFF.heads"
+        if [ "$i" != "${#LIST[@]}" ]; then
+          printf '### Valystrum Security Scan\n\nThe scan did not finish: %s of the %s files git takes for binary could not be read, so the job fails rather than pass a change it did not read.\n' "$(( ${#LIST[@]} - i ))" "${#LIST[@]}" >> "${SUMMARY:-${GITHUB_STEP_SUMMARY:-/dev/null}}"
+          echo "Valystrum could not read $(( ${#LIST[@]} - i )) of the ${#LIST[@]} files git takes for binary: the scan did not finish." >&2
+          exit 1
+        fi
+        # 2. The text of a file binary only by an attribute, a diff driver or core.bigFileThreshold (--text), 50 files and
+        # 16,000 characters of paths at most to a call, so no command line comes near a platform's limit.
+        i=0
+        while [ "$i" -lt "${#TEXTS[@]}" ]; do
+          BATCH=(); LEN=0
+          while [ "$i" -lt "${#TEXTS[@]}" ] && [ "${#BATCH[@]}" -lt 50 ] && { [ "${#BATCH[@]}" = 0 ] || [ $((LEN + ${#TEXTS[$i]} + 1)) -le 16000 ]; }; do
+            BATCH+=("${TEXTS[$i]}"); LEN=$((LEN + ${#TEXTS[$i]} + 1)); i=$((i + 1))
+          done
+          git -c core.quotePath=false -c diff.relative=false diff --no-color --no-ext-diff --text --no-textconv --irreversible-delete --src-prefix=a/ --dst-prefix=b/ --unified=3 -M30% "$BASE"...HEAD -- "${BATCH[@]}" >> "$DIFF"
+        done
+        # 3. The binary files' text, after all the text: their headers counted, at most 200 files and 512 KB in all, within
+        # the room the text leaves under the 2 MB the request may carry; a file of under 4 KB of text goes whole from 64 KB of
+        # its own, so many large files cannot crowd out the small ones. A file read in part, or not at all, is counted.
+        CUT=0
+        [ ! -s "$DIFF.heads" ] || CUT=$(RUNS_HEADS="$DIFF.heads" RUNS_DIFF="$DIFF" LC_ALL=C awk -v BINMODE=3 -v room=$((1536 * 1024 - 64 * 1024 - $(wc -c < "$DIFF" | tr -d ' '))) '
+        BEGIN { heads = ENVIRON["RUNS_HEADS"]; out = ENVIRON["RUNS_DIFF"]; cap = room > 512 * 1024 ? 512 * 1024 : room; small = 65536
+          hunk["whole"] = "@@ the printable runs of a binary file, no line numbers @@"
+          hunk["cut"] = "@@ the printable runs of a binary file, cut, no line numbers @@"
+          hunk["none"] = "@@ the printable runs of a binary file, none, no line numbers @@" }
+        /^=/ {
+          if ((getline head < heads) <= 0) head = ""
+          split(substr($0, 2), a, " "); bytes = a[1] + 0; state = a[2]; on = 0
+          cost = length(head) + 1 + length(hunk["cut"]) + 1
+          if (state != "cut" && bytes < 4096 && cost + bytes <= small && cost + bytes <= room) {
+            print head >> out; print hunk[state] >> out; small -= cost + bytes; room -= cost + bytes; on = 2; next
+          }
+          if (++files > 200 || cost > cap || cost > room) { cut++; next }
+          if (state == "cut" || cost + bytes > cap || cost + bytes > room) { state = "cut"; cut++ }
+          print head >> out; print hunk[state] >> out; cap -= cost; room -= cost; on = 1
+          next
+        }
+        on == 2 { print >> out; next }
+        on { if (length($0) + 1 > cap || length($0) + 1 > room) { on = 0; next } print >> out; cap -= length($0) + 1; room -= length($0) + 1 }
+        END { print cut + 0 }' "$DIFF.runs")
+        # ── end of the change's diff
         echo "base=$BASE"        >> "$GITHUB_OUTPUT"
         echo "changed=$CHANGED"  >> "$GITHUB_OUTPUT"
+        echo "cut=$CUT"  >> "$GITHUB_OUTPUT"
         echo "$CHANGED file(s) changed."
+        [ "$CUT" = 0 ] || echo "::warning::$CUT binary file(s) read only in part, or not at all (64 KB each, 512 KB and 200 files in all): a key past that is not read."
 
     - id: scan
       name: Valystrum security scan
+      if: github.event_name != 'delete'
       shell: bash
       env:
         WEBHOOK_URL: ${{ inputs.webhook-url }}
@@ -108,10 +329,19 @@ runs:
         GH_TOKEN_INPUT: ${{ inputs.github-token }}
         BASE: ${{ steps.diff.outputs.base }}
         CHANGED: ${{ steps.diff.outputs.changed }}
+        CUT: ${{ steps.diff.outputs.cut }}
+        HISTORY: ${{ steps.diff.outputs.history }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        # The repository the scan names (GITHUB_REPOSITORY) by GitHub's own id for it, which a rename keeps.
+        VALYSTRUM_REPOSITORY_PROVIDER: github
+        VALYSTRUM_REPOSITORY_ID: ${{ github.repository_id }}
       run: |
         set -euo pipefail
+        # Not checked until a scan finishes: whatever way out comes first (an error, an abort), the outputs say so.
+        echo "passed=false" >> "$GITHUB_OUTPUT"
+        echo "checked=false" >> "$GITHUB_OUTPUT"
 
         if [ -z "$WEBHOOK_SECRET" ]; then
           echo "::error::webhook-secret is empty. Check the repository secret name in your workflow."
@@ -119,9 +349,40 @@ runs:
         fi
 
         DIFF="$RUNNER_TEMP/valystrum.diff"
+        # What the diff could not carry whole is said on every way out of the scan.
+        diff_notes() {
+          [ "${CUT:-0}" = 0 ] || printf '\n_%s binary file(s) read only in part, or not at all: their printable text goes after the text files, up to 64 KB each and 512 KB and 200 files in all, so a key past that is not read._\n' "$CUT"
+          [ -z "${SKIPPED_NOTE:-}" ] || printf '\n_%s_\n' "$SKIPPED_NOTE"
+        }
+        # A scan that could not run, or did not finish, fails the job: a change nobody checked must not pass as one
+        # that was. Only fail-on-error: false lets it pass, with a warning. Says which in the log and the summary;
+        # returns 1 when the job fails. The outputs then read checked=false and passed=false, whatever the opt-out.
+        CHECKED=true
+        # shellcheck disable=SC2016  # Markdown backticks, not a command
+        unchecked() { # what happened, and what it left unchecked
+          CHECKED=false
+          if [ "$FAIL_ON_ERROR" = "false" ]; then
+            echo "::warning::$1. The job passes only because fail-on-error is false: this change goes through unchecked."
+            printf '\n**%s.** The job passes only because `fail-on-error` is false: this change goes through unchecked.\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            return 0
+          fi
+          echo "::error::$1. The job fails, so that a change nobody checked does not pass. To let it pass when the scan cannot run or finish, accepting that, set fail-on-error to false."
+          printf '\n**%s.** The job fails, so that a change nobody checked does not pass. `fail-on-error: false` lets it pass when the scan cannot run or finish, accepting that.\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          return 1
+        }
+        # The clone's history was cut off and could not be deepened, so no diff shows the change (the diff step).
+        if [ "${HISTORY:-}" = missing ]; then
+          echo "### Valystrum Security Scan" >> "$GITHUB_STEP_SUMMARY"
+          RC=0
+          unchecked "The scan did not run: the history needed to find the changed files is missing: use a full checkout (fetch-depth: 0 on actions/checkout). Nothing was checked" || RC=1
+          echo "findings=0" >> "$GITHUB_OUTPUT"
+          echo "scan-id=" >> "$GITHUB_OUTPUT"
+          exit "$RC"
+        fi
+        # Nothing was sent, so nothing was checked (D-48, v0.41.1): the job passes, and passed and checked stay 'false'.
         if [ ! -s "$DIFF" ]; then
           echo "No changes to scan."
-          echo "passed=true"  >> "$GITHUB_OUTPUT"
+          { echo "### Valystrum Security Scan"; echo ""; echo "No changes to scan: nothing was checked, so the outputs passed and checked read 'false'. With \`paths\` set, no changed file is inside them."; diff_notes; } >> "$GITHUB_STEP_SUMMARY"
           echo "findings=0"   >> "$GITHUB_OUTPUT"
           echo "scan-id="     >> "$GITHUB_OUTPUT"
           exit 0
@@ -130,32 +391,61 @@ runs:
         # ── Changed file contents ────────────────────────────────────────────
         # SAST parses whole files; a unified diff carries only hunks. Without
         # these the platform checks secrets only, and reports why.
-        # Caps mirror the server's: 300 files, 512 KB each, 2 MB total body.
+        # Caps mirror the server's: 300 files, 512,000 bytes each (the code
+        # scanner's own cap, so it never drops a file sent), 2 MB total body. A
+        # file left out by them is named in the log and the summary.
         FILES_JSON="$RUNNER_TEMP/valystrum-files.json"
         echo "[]" > "$FILES_JSON"
+        MODULES_JSON="$RUNNER_TEMP/valystrum-modules.json"
+        echo "{}" > "$MODULES_JSON"
 
         if [ "$SEND_FILES" = "true" ]; then
-          : > "$RUNNER_TEMP/file-list.txt"
           # Deleted files have no content to scan; skip them (status filter ACMR).
-          git diff --name-only --diff-filter=ACMR "$BASE"...HEAD > "$RUNNER_TEMP/file-list.txt" || true
+          git -c diff.relative=false diff -z --name-only --diff-filter=ACMR "$BASE"...HEAD > "$RUNNER_TEMP/changed-list.txt" || true
+          cp "$RUNNER_TEMP/changed-list.txt" "$RUNNER_TEMP/file-list.txt"
+          # Trivy evaluates a Terraform module whole, so every Terraform file of each directory a changed one is in goes too,
+          # after the changed files and within the same caps, with that directory's list: Valystrum counts a Terraform file
+          # read only when its whole directory arrived.
+          : > "$RUNNER_TEMP/modules.ndjson"
+          DIRS=$'\n'
+          while IFS= read -r -d '' f; do
+            case "$f" in *.tf | *.tf.json) ;; *) continue ;; esac
+            d="${f%/*}"; [ "$d" = "$f" ] && d="."
+            case "$DIRS" in *$'\n'"$d"$'\n'*) continue ;; esac
+            DIRS="$DIRS$d"$'\n'
+            while IFS= read -r -d '' m; do
+              m="${m#./}"; m="${m#./}"  # find ./. names ././main.tf
+              printf '%s\0' "$m" >> "$RUNNER_TEMP/file-list.txt"
+              jq -n --arg dir "$d" --arg path "$m" '{dir: $dir, path: $path}' >> "$RUNNER_TEMP/modules.ndjson"
+            done < <(find "./$d" -maxdepth 1 -type f \( -name '*.tf' -o -name '*.tf.json' -o -name '*.tfvars' -o -name '*.tfvars.json' \) -print0)
+          done < "$RUNNER_TEMP/changed-list.txt"
+          jq -s 'reduce .[] as $e ({}; .[$e.dir] += [$e.path])' "$RUNNER_TEMP/modules.ndjson" > "$MODULES_JSON"
 
           BUDGET=$((1500 * 1024))   # leave headroom under the 2 MB body cap for the diff
           USED=0
           COUNT=0
           SKIPPED=0
+          SENT=$'\n'
           : > "$RUNNER_TEMP/files.ndjson"
+          : > "$RUNNER_TEMP/skipped.ndjson"
+          skip() { SKIPPED=$((SKIPPED+1)); jq -n --arg path "$1" '$path' >> "$RUNNER_TEMP/skipped.ndjson"; }
 
-          while IFS= read -r f; do
+          while IFS= read -r -d '' f; do
             [ -z "$f" ] && continue
             [ -f "$f" ] || continue
-            [ "$COUNT" -ge 300 ] && { SKIPPED=$((SKIPPED+1)); continue; }
+            case "$SENT" in *$'\n'"$f"$'\n'*) continue ;; esac
+            SENT="$SENT$f"$'\n'
+            [ "$COUNT" -ge 300 ] && { skip "$f"; continue; }
 
             SIZE=$(wc -c < "$f" | tr -d ' ')
-            if [ "$SIZE" -gt $((512 * 1024)) ] || [ $((USED + SIZE)) -gt "$BUDGET" ]; then
-              SKIPPED=$((SKIPPED+1)); continue
+            if [ "$SIZE" -gt 512000 ] || [ $((USED + SIZE)) -gt "$BUDGET" ]; then
+              skip "$f"; continue
             fi
-            # Binary files break JSON encoding and mean nothing to the scanners.
-            if LC_ALL=C grep -qI . "$f" 2>/dev/null; then
+            # Binary files break JSON encoding and mean nothing to the scanners. An empty file is text (an empty main.tf).
+            if [ "$SIZE" -eq 0 ] || LC_ALL=C grep -qI . "$f" 2>/dev/null; then
+              # Measured as sent: jq makes each byte that is not UTF-8 a U+FFFD of three, and the code scanner counts those.
+              SIZE=$(jq -Rrs 'utf8bytelength' "$f")
+              if [ "$SIZE" -gt 512000 ] || [ $((USED + SIZE)) -gt "$BUDGET" ]; then skip "$f"; continue; fi
               jq -Rn --arg path "$f" --rawfile content "$f" '{path: $path, content: $content}' \
                 >> "$RUNNER_TEMP/files.ndjson"
               USED=$((USED + SIZE)); COUNT=$((COUNT+1))
@@ -166,6 +456,17 @@ runs:
             jq -s '.' "$RUNNER_TEMP/files.ndjson" > "$FILES_JSON"
           fi
           echo "Sending $COUNT file(s) for code analysis$([ "$SKIPPED" -gt 0 ] && echo ", $SKIPPED skipped (size/binary/cap)")."
+          if [ "$SKIPPED" -gt 0 ]; then
+            # Each name one line in the log (no log command starts in it), one code span in the summary; 20 named at most.
+            skipped_names() {
+              jq -rs --arg md "$1" 'def safe: tostring | gsub("[\r\n]+"; " ") | gsub("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; "?") | gsub("##(?=vso\\[|\\[)"; "#%23") | gsub("::"; ":%3A");
+                     def code: tostring | gsub("\\|"; "\\|") | . as $t | ("`" * (([$t | scan("`+") | length] | max // 0) + 1)) as $f | "\($f) \($t) \($f)";
+                     (.[:20] | map(safe | if $md == "" then . else code end) | join(", ")) + (if length > 20 then ", and \(length - 20) more" else "" end)' "$RUNNER_TEMP/skipped.ndjson"
+            }
+            WHY_SKIPPED="file(s) not sent, so their code and IaC were not analysed (each over 512,000 bytes, or past the 300 files or about 1.5 MB of contents one scan carries; their diff is still read for secrets)"
+            echo "::warning::$SKIPPED $WHY_SKIPPED: $(skipped_names "")"
+            SKIPPED_NOTE="$SKIPPED $WHY_SKIPPED: $(skipped_names md)."
+          fi
         else
           echo "send-file-contents is false: only secrets will be scanned (code analysis and IaC checks need the files)."
         fi
@@ -181,31 +482,43 @@ runs:
         # time order two scans of one branch that finish out of order; the default branch decides a finding found on
         # several branches.
         COMMITTED_AT=$(git log -1 --format=%cI HEAD 2>/dev/null || true)
+        BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+        # A fork's branch goes under a name no branch of the repository can have: git refuses a colon in a branch name.
+        if [ -n "${HEAD_REPO:-}" ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then BRANCH="$HEAD_REPO:$BRANCH"; fi
+        # The GitHub token is read from the step's environment ($ENV), never put in a command line another process on
+        # the runner can read.
         jq -n \
           --arg repo "$GITHUB_REPOSITORY" \
-          --arg branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+          --arg branch "$BRANCH" \
           --arg commitSha "$GITHUB_SHA" \
           --arg sequence "${GITHUB_RUN_ID:-}" \
           --arg committedAt "$COMMITTED_AT" \
           --arg defaultBranch "${DEFAULT_BRANCH:-}" \
           --rawfile diff "$DIFF.b64" \
-          --arg githubToken "$GH_TOKEN_INPUT" \
           --argjson prNumber "${PR_NUMBER:-null}" \
           --slurpfile files "$FILES_JSON" \
+          --slurpfile modules "$MODULES_JSON" \
           '{repo: $repo, branch: $branch, commitSha: $commitSha, diff: $diff, files: $files[0]}
+           + (if ($modules[0] | length) == 0 then {} else {modules: $modules[0]} end)
            + (if $sequence == "" then {} else {sequence: ($sequence | tonumber)} end)
            + (if $committedAt == "" then {} else {committedAt: $committedAt} end)
            + (if $defaultBranch == "" then {} else {defaultBranch: $defaultBranch} end)
            + (if $prNumber == null then {} else {prNumber: $prNumber} end)
-           + (if $githubToken == "" then {} else {githubToken: $githubToken} end)' \
+           + ($ENV | if (.VALYSTRUM_REPOSITORY_PROVIDER // "") == "" or (.VALYSTRUM_REPOSITORY_ID // "") == "" then {}
+              else {repositoryProvider: .VALYSTRUM_REPOSITORY_PROVIDER, repositoryId: .VALYSTRUM_REPOSITORY_ID} end)
+           + ($ENV.GH_TOKEN_INPUT // "" | if . == "" then {} else {githubToken: .} end)' \
           > "$PAYLOAD"
 
         BYTES=$(wc -c < "$PAYLOAD" | tr -d ' ')
+        WITHHELD=""
         if [ "$BYTES" -gt $((2 * 1024 * 1024)) ]; then
           echo "::warning::Payload is ${BYTES} bytes (over the 2 MB cap); sending without file contents, so only secrets will be scanned."
           jq 'del(.files)' "$PAYLOAD" > "$PAYLOAD.tmp" && mv "$PAYLOAD.tmp" "$PAYLOAD"
+          # Code analysis and the IaC checks are switched off for the whole change: a scan that did not finish (below).
+          [ "${COUNT:-0}" = 0 ] || WITHHELD="$COUNT"
         fi
 
+        send_scan() {
         # Stamped HMAC-SHA256: the digest covers "<unix seconds>.<body>",
         # over the exact bytes curl sends (--data-binary is verbatim). The platform
         # accepts a stamp within five minutes and once, so every attempt signs
@@ -225,81 +538,111 @@ runs:
           case "$CODE" in 000|408|429|5??) ;; *) break ;; esac
           if [ "$ATTEMPT" -lt 3 ]; then sleep $((1 << (ATTEMPT - 1))); fi
         done
+        }
+        # The code scanner serves every organisation from two slots, and answers an organisation's second scan at once
+        # with `timeout`: a scan whose files it timed out on (busy, or slow) goes again, at most three tries, 15 to 25
+        # seconds apart. One request does the secret scan and code analysis, so the whole request goes again, and each
+        # try is a scan of its own in Valystrum. A `timeout` on the last try is a scan that did not finish (below).
+        SCAN_TRIES=3
+        SCAN_TRY=1
+        send_scan
+        while [ "$CODE" = 200 ] && [ "$SCAN_TRY" -lt "$SCAN_TRIES" ] && [ "$(jq -r '(.files // []) | length' "$PAYLOAD")" -gt 0 ] \
+          && jq -se 'length == 1 and .[0].scanned.sastStatus == "timeout"' "$RESPONSE" >/dev/null 2>&1; do
+          WAIT=$((15 + RANDOM % 11))
+          echo "Valystrum's code scanner was busy or timed out (try $SCAN_TRY of $SCAN_TRIES): retrying the whole scan in $WAIT s."
+          sleep "$WAIT"
+          SCAN_TRY=$((SCAN_TRY + 1))
+          send_scan
+        done
 
         if [ "$CODE" != "200" ]; then
-          echo "::error::Valystrum scan failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null)"
-          echo "passed=true" >> "$GITHUB_OUTPUT"
+          # The body as one line of printable text, no log command a CI platform acts on (`##vso[`, `::`) left in it.
+          echo "::error::Valystrum scan failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null | LC_ALL=C tr -c '[:print:]' '?' | sed 's/##/#%23/g; s/::/:%3A/g')"
+          case "$CODE" in
+            000) WHY="Valystrum could not be reached, or did not answer within 120 seconds, on each of three attempts" ;;
+            413) WHY="the request was over the 2 MB Valystrum accepts (HTTP 413)" ;;
+            5??) WHY="Valystrum answered HTTP $CODE on each of three attempts" ;;
+            *) WHY="Valystrum refused the request (HTTP $CODE)" ;;
+          esac
+          echo "### Valystrum Security Scan" >> "$GITHUB_STEP_SUMMARY"
+          RC=0
+          unchecked "The scan did not run: $WHY. Nothing was checked" || RC=1
+          {
+            # shellcheck disable=SC2016  # Markdown backticks, not a command
+            [ "$CODE" != 413 ] || printf '\nA large text file in the change, most likely, took the request over 2 MB: narrow the scan with `paths`.\n'
+            diff_notes
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "passed=false" >> "$GITHUB_OUTPUT"
           echo "findings=0"  >> "$GITHUB_OUTPUT"
           echo "scan-id="    >> "$GITHUB_OUTPUT"
-          # Fail-open by default: a scanner outage must never block a merge.
-          [ "$FAIL_ON_ERROR" = "true" ] && exit 1
-          exit 0
+          echo "checked=false" >> "$GITHUB_OUTPUT"
+          exit "$RC"
         fi
 
         # ── A scan the platform could not complete ─────────────────────────
         # A scanner fault after the request was accepted still answers 200, with
         # `error` in the body ({ passed: true, error: "scan_error" }): nothing was
-        # checked. fail-on-error fails on that too; left false (the default), the
-        # job passes with a warning that says nothing was checked. An answer that
-        # is not a JSON object (a proxy's page, an empty body) is the same case:
-        # read below, it would fail the job under `set -e` whatever fail-on-error says.
+        # checked, so the job fails, unless fail-on-error is false, which passes it
+        # with a warning that says nothing was checked. Anything but one JSON
+        # object carrying a verdict is the same case: a proxy's page, an empty
+        # body, two documents, an object without a boolean `passed` and a list of
+        # `findings`, one whose `scanned` or `checks` has the wrong shape, or one
+        # that lists `errors`. Read as nothing checked, never as a pass.
         SCAN_ERROR="unreadable answer"
-        jq -e 'type == "object"' "$RESPONSE" >/dev/null 2>&1 && SCAN_ERROR=$(jq -r '.error // ""' "$RESPONSE")
+        jq -se 'length == 1 and (.[0] | type == "object")' "$RESPONSE" >/dev/null 2>&1 \
+          && SCAN_ERROR=$(jq -r '(.error // "") | if type == "string" then . else tojson end | gsub("[^A-Za-z0-9_ .,:()/-]"; "?") | .[:200]' "$RESPONSE")
+        [ -n "$SCAN_ERROR" ] || jq -e '(.passed | type == "boolean") and (.findings | type == "array") and all(.findings[]; type == "object")
+          and (.scanned | type == "object") and (.scanned.checks | type == "array" and all(.[]; type == "string"))' \
+          "$RESPONSE" >/dev/null 2>&1 || SCAN_ERROR="unreadable answer"
+        [ -n "$SCAN_ERROR" ] || jq -e '.errors == null or .errors == []' "$RESPONSE" >/dev/null 2>&1 || SCAN_ERROR="errors in the answer"
         if [ -n "$SCAN_ERROR" ]; then
-          echo "passed=true" >> "$GITHUB_OUTPUT"
+          echo "passed=false" >> "$GITHUB_OUTPUT"
           echo "findings=0"  >> "$GITHUB_OUTPUT"
-          echo "scan-id=$(jq -r '.scanId // ""' "$RESPONSE" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          # The scan's id only from one JSON object, so no second document puts a line of its own in the outputs.
+          echo "scan-id=$(jq -rs 'if length == 1 then (.[0].scanId? // "" | tostring | gsub("[^A-Za-z0-9_-]"; "")) else "" end' "$RESPONSE" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "checked=false" >> "$GITHUB_OUTPUT"
           echo "### Valystrum Security Scan" >> "$GITHUB_STEP_SUMMARY"
-          echo "The scan could not be completed (\`$SCAN_ERROR\`): nothing was checked." >> "$GITHUB_STEP_SUMMARY"
-          if [ "$FAIL_ON_ERROR" = "true" ]; then
-            echo "::error::Valystrum could not complete the scan ($SCAN_ERROR); fail-on-error is true, so the job fails."
-            exit 1
-          fi
-          echo "::warning::Valystrum could not complete the scan ($SCAN_ERROR): nothing was checked. The job passes because fail-on-error is false."
-          exit 0
+          RC=0
+          unchecked "Valystrum could not complete the scan (\`$SCAN_ERROR\`): nothing was checked" || RC=1
+          exit "$RC"
         fi
 
-        # NOT `.passed // true`: jq's `//` treats `false` as absent, so a failed
-        # scan would read as a pass and the gate would never block anything.
-        PASSED=$(jq -r 'if .passed == null then true else .passed end' "$RESPONSE")
+        # The answer's shape is checked above: `passed` is a boolean, so `false` reads as a fail.
+        PASSED=$(jq -r '.passed' "$RESPONSE")
         COUNT=$(jq  -r '.findings | length // 0' "$RESPONSE")
-        SCAN_ID=$(jq -r '.scanId // ""'    "$RESPONSE")
-        SAST_STATUS=$(jq -r '.scanned.sastStatus // "unknown"' "$RESPONSE")
+        SCAN_ID=$(jq -r '.scanId // "" | tostring | gsub("[^A-Za-z0-9_-]"; "")' "$RESPONSE")
+        SAST_STATUS=$(jq -r '.scanned.sastStatus // "unknown" | tostring | gsub("[^A-Za-z0-9_-]"; "?")' "$RESPONSE")
         SAST_FILES=$(jq -r '.scanned.sastFilesScanned // 0'    "$RESPONSE")
 
-        echo "passed=$PASSED"    >> "$GITHUB_OUTPUT"
         echo "findings=$COUNT"   >> "$GITHUB_OUTPUT"
         echo "scan-id=$SCAN_ID"  >> "$GITHUB_OUTPUT"
 
         # ── A code and IaC scanner that did not finish the files sent ────────
-        # The files went, but the platform's scanner timed out, failed or is not
-        # configured, so code analysis, the IaC checks or both did not run;
-        # `scanned.checks` names what did, and what did still gates the merge.
-        # fail-on-error treats this as a scan the platform could not complete and
-        # fails the job once the summary and the findings are written; left false
-        # (the default), the job goes on with a warning that names what ran.
+        # The files went, and anything but `ok` from the platform's scanner (it
+        # timed out, failed, is not configured, read none of them, or named no
+        # status) left code analysis, the IaC checks or both undone;
+        # `scanned.checks` names what did run, and what did still gates the merge.
+        # This is a scan the platform could not complete: the job fails once the
+        # summary and the findings are written, unless fail-on-error is false,
+        # which lets it go on with a warning that names what ran. With no files
+        # sent, `no_files` is the answer and secrets alone are the check; an `ok`
+        # that names no check at all, with files sent, checked nothing either.
         SENT=$(jq -r '(.files // []) | length' "$PAYLOAD")
         CHECKS=$(jq -r '(.scanned.checks // ["secrets"]) | join(", ")' "$RESPONSE")
         INCOMPLETE=""
         case "$SAST_STATUS" in
-          timeout|error|not_configured) if [ "$SENT" -gt 0 ]; then INCOMPLETE="$SAST_STATUS"; fi ;;
+          ok) if [ "$SENT" -gt 0 ] && [ -z "$CHECKS" ]; then INCOMPLETE="no_checks"; fi ;;
+          *) if [ "$SENT" -gt 0 ]; then INCOMPLETE="${SAST_STATUS:-unknown}"; fi ;;
         esac
-        if [ -n "$INCOMPLETE" ]; then
-          if [ "$FAIL_ON_ERROR" = "true" ]; then
-            echo "::error::Valystrum's code and IaC scanner did not finish the files sent ($INCOMPLETE); only these checks ran: $CHECKS. fail-on-error is true, so the job fails."
-          else
-            echo "::warning::Valystrum's code and IaC scanner did not finish the files sent ($INCOMPLETE); only these checks ran: $CHECKS. The job goes on because fail-on-error is false."
-          fi
-        fi
 
         # ── Job summary ──────────────────────────────────────────────────────
         {
           echo "### Valystrum Security Scan"
           echo ""
-          if [ "$SAST_STATUS" = "ok" ]; then
-            echo "Analysed **$SAST_FILES** file(s): SAST, secrets and IaC."
-          elif [ -n "$INCOMPLETE" ]; then
+          if [ -n "$INCOMPLETE" ]; then
             echo "The code and IaC scanner did not finish the files sent (\`$INCOMPLETE\`). Checks that ran: $CHECKS."
+          elif [ "$SAST_STATUS" = "ok" ]; then
+            echo "Analysed **$SAST_FILES** file(s): SAST, secrets and IaC."
           else
             echo "Scanned the diff for secrets only. Code analysis and IaC checks: \`$SAST_STATUS\` (they need the changed files)."
           fi
@@ -309,17 +652,45 @@ runs:
           else
             echo "| Severity | Rule | Location |"
             echo "|---|---|---|"
-            jq -r '.findings | sort_by(
+            # Each name is one code span: no markdown, link or mention in a committer's file name renders, and no pipe or newline
+            # breaks the row.
+            jq -r 'def safe: tostring | gsub("[\r\n]+"; " ") | gsub("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; "?") | gsub("##(?=vso\\[|\\[)"; "#%23") | gsub("::"; ":%3A");
+                   def code: tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|") | . as $t | ("`" * (([$t | scan("`+") | length] | max // 0) + 1)) as $f | "\($f) \($t) \($f)";
+                   .findings | sort_by(
                      if .severity=="critical" then 0 elif .severity=="high" then 1
                      elif .severity=="medium" then 2 else 3 end)
-                   | .[:20][] | "| \(.severity) | `\(.ruleId)` | `\(.file):\(.line)` |"' "$RESPONSE"
+                   | .[:20][] | "| \(.severity) | \(.ruleId | code) | \("\(.file | safe):\(.line)" | code) |"' "$RESPONSE"
             [ "$COUNT" -gt 20 ] && echo "" && echo "_…and $((COUNT - 20)) more._"
           fi
+          # A secret the change declared a test fixture is named here too, so its reviewer sees each declaration.
+          FIXTURES=$(jq -r '.scanned.fixturesDeclared // 0' "$RESPONSE")
+          if [ "$FIXTURES" != "0" ]; then
+            # shellcheck disable=SC2016  # Markdown backticks, not a command
+            printf '\n_%s secret(s) declared a test fixture by `valystrum:fixture-secret`: not blocking, written to the audit trail, recorded in the Valystrum register only where the whole file proves it. Check each is no real credential._\n' "$FIXTURES"
+          fi
+          diff_notes
           [ -n "$SCAN_ID" ] && echo "" && echo "_Scan ID: \`$SCAN_ID\`_"
         } >> "$GITHUB_STEP_SUMMARY"
+        # The scanner that did not finish the files sent fails the job once the findings are out (below). So do lines of
+        # the change left unread for secrets (D-48, v0.41.1): a file of the diff Valystrum could not read, a binary file
+        # read in part or not at all.
+        UNREAD=$(jq -r '(.scanned.filesUnread // 0) | tostring | gsub("[^0-9]"; "?")' "$RESPONSE")
+        RC=0
+        [ -z "$INCOMPLETE" ] || unchecked "Valystrum's code and IaC scanner did not finish the files sent ($INCOMPLETE): only these checks ran: $CHECKS" || RC=1
+        [ -z "$WITHHELD" ] || unchecked "The changed files took the request over 2 MB, so their $WITHHELD file(s) went without contents and code analysis and the IaC checks did not run: only these checks ran: $CHECKS" || RC=1
+        [ "$UNREAD" = 0 ] || unchecked "Valystrum could not read $UNREAD file(s) of the diff, so their lines were not scanned for secrets" || RC=1
+        [ "${CUT:-0}" = 0 ] || unchecked "$CUT binary file(s) of the change were read only in part, or not at all (64 KB each, 512 KB and 200 files in all), so a key past that was not read" || RC=1
+        # A scan that did not run or finish never reads as passed.
+        if [ "$CHECKED" = true ]; then echo "passed=$PASSED" >> "$GITHUB_OUTPUT"; else echo "passed=false" >> "$GITHUB_OUTPUT"; fi
+        echo "checked=$CHECKED" >> "$GITHUB_OUTPUT"
 
         # Findings are annotated inline so they show on the PR's Files tab.
-        jq -r '.findings[]? | "::\(if .severity=="critical" or .severity=="high" then "error" else "warning" end) file=\(.file),line=\(.line),title=\(.ruleId)::\(.message)"' "$RESPONSE" || true
+        # Escaped as GitHub's workflow commands ask: a committer's file name can neither end the line nor add a property.
+        # A code finding reads as the register titles it (D-66): a possible pattern match, with Valystrum's raise named.
+        jq -r 'def data: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+               def prop: data | gsub(":"; "%3A") | gsub(","; "%2C");
+               def said: (if .kind == "sast" then "Possible: " else "" end) + (.message | data) + (if .kind == "sast" and .severity == "critical" then " (Valystrum raised it to critical)" else "" end);
+               .findings[]? | "::\(if .severity=="critical" or .severity=="high" then "error" else "warning" end) file=\(.file | prop),line=\(.line | prop),title=\(.ruleId | prop)::\(said)"' "$RESPONSE" || true
 
         if [ "$PASSED" != "true" ]; then
           echo "::error::Valystrum: $COUNT finding(s), including critical/high. See the job summary."
@@ -327,8 +698,6 @@ runs:
         fi
 
         # The scanner that did not finish the files sent (above), once the summary and the findings are out.
-        if [ -n "$INCOMPLETE" ] && [ "$FAIL_ON_ERROR" = "true" ]; then
-          exit 1
-        fi
+        [ "$RC" = 0 ] || exit 1
 
         echo "Scan complete: $COUNT finding(s), passed=$PASSED."
